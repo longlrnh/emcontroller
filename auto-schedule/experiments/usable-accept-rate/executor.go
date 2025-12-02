@@ -117,7 +117,7 @@ func Execute(appCount, repeatCount int) {
 				}
 
 				// Calculate temperature and losses for this scheduling
-				avgTemp, avgPerfLoss, avgPowerOverhead := calculateTemperatureAndLosses()
+				avgTemp, avgPerfLoss, avgPowerOverhead := calculateTemperatureAndLosses(apps, acceptedApps)
 				if avgTemp > 0 {
 					// Update running averages
 					oldCount := results[j].temperatureCount
@@ -389,21 +389,84 @@ func makeExperimentAppsWithoutServer(namePrefix string, count int) ([]models.K8s
 
 // calculateTemperatureAndLosses calculates average temperature and losses
 // Uses random temperature between 20-30°C for experiments
-func calculateTemperatureAndLosses() (float64, float64, float64) {
-	// Generate random temperature between 20-30°C
-	// Using a local random generator to avoid global state issues
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	// Random temperature: 20.0 + random(0.0 to 10.0) = 20.0 to 30.0
-	temperature := 20.0 + rng.Float64()*10.0
+// calculateTemperatureAndLosses tính nhiệt độ & loss dựa trên các app được accept.
+// Ý tưởng: càng nhiều CPU được accept ⇒ utilization cao ⇒ DC nóng hơn ⇒ perfLoss & powerOverhead cao hơn.
+func calculateTemperatureAndLosses(allApps []models.K8sApp, acceptedApps []models.AppInfo) (float64, float64, float64) {
+	if len(allApps) == 0 {
+		// Không có app nào → coi như 25°C, không loss
+		return 25.0, 0.0, 0.0
+	}
 
-	// Calculate losses based on temperature
+	// Dùng lại model Application để lấy CPU của từng app
+	appMap, err := asmodel.GenerateApplications(allApps)
+	if err != nil {
+		log.Printf("calculateTemperatureAndLosses: GenerateApplications error: %v, dùng fallback đơn giản", err)
+
+		// Fallback: utilization xấp xỉ theo tỉ lệ số app được accept
+		util := float64(len(acceptedApps)) / float64(len(allApps))
+		if util < 0 {
+			util = 0
+		}
+		if util > 1 {
+			util = 1
+		}
+		temperature := 20.0 + 10.0*util
+		perfLoss, powerOverhead := calculateLosses(temperature)
+		return temperature, perfLoss, powerOverhead
+	}
+
+	// Tính tổng CPU toàn bộ app và tổng CPU của app được accept
+	var totalCPU float64
+	for _, app := range appMap {
+		if app.Resources.CpuCore > 0 {
+			totalCPU += app.Resources.CpuCore
+		} else {
+			totalCPU += 1.0
+		}
+	}
+
+	if totalCPU <= 0 {
+		return 25.0, 0.0, 0.0
+	}
+
+	// Map AppName -> Application để tra nhanh
+	appByName := make(map[string]asmodel.Application, len(appMap))
+	for name, app := range appMap {
+		appByName[name] = app
+	}
+
+	var usedCPU float64
+	for _, ai := range acceptedApps {
+		app, ok := appByName[ai.AppName]
+		if !ok {
+			continue
+		}
+		if app.Resources.CpuCore > 0 {
+			usedCPU += app.Resources.CpuCore
+		} else {
+			usedCPU += 1.0
+		}
+	}
+
+	// Utilization của DC
+	util := usedCPU / totalCPU
+	if util < 0 {
+		util = 0
+	}
+	if util > 1 {
+		util = 1
+	}
+
+	// Map utilization -> nhiệt độ (đơn giản nhưng nhất quán với fitMTDP)
+	//  - idle: ~20°C
+	//  - full load: ~30°C
+	temperature := 20.0 + 10.0*util
+
 	perfLoss, powerOverhead := calculateLosses(temperature)
-
 	return temperature, perfLoss, powerOverhead
 }
 
-// calculateLosses calculates performance loss and power overhead based on temperature
-// Uses the same model as in Python code
+// calculateLosses giữ nguyên như bạn đang có
 func calculateLosses(temperature float64) (float64, float64) {
 	var performanceLoss float64
 	var powerOverhead float64

@@ -217,13 +217,13 @@ func runMTDPExperiment(apps []models.K8sApp) ([]models.AppInfo, bool, error) {
 		return nil, false, err
 	}
 	params := gaParams{
-		PopSize:        70,        // Larger population for better exploration
-		MaxGenerations: 100,       // More generations for convergence
-		CrossoverProb:  0.92,      // High crossover for exploitation
-		MutationProb:   0.015,     // Lower mutation for stability
-		EliteCount:     6,         // More elite preservation
-		TournamentSize: 5,         // Larger tournament for selection pressure
-		PenaltyWeight:  10,        // Strong penalty for violations
+		PopSize:        70,    // Larger population for better exploration
+		MaxGenerations: 100,   // More generations for convergence
+		CrossoverProb:  0.92,  // High crossover for exploitation
+		MutationProb:   0.015, // Lower mutation for stability
+		EliteCount:     6,     // More elite preservation
+		TournamentSize: 5,     // Larger tournament for selection pressure
+		PenaltyWeight:  10,    // Strong penalty for violations
 	}
 	sol := runGA(apps, resList, caps, params, fitMTDP)
 	return solutionToAcceptedApps(apps, sol)
@@ -543,57 +543,73 @@ func evaluateFitness(genes []bool, apps []models.K8sApp, resList []appRes, caps 
 		return w1*priNorm + w2*slack - w3*imbalance
 
 	case fitMTDP:
-		// MTDP fitness: Temperature-aware + Consolidation-aware
-		// Based on "Minimizing Data Center Cooling and Server Power Costs" (ISLPED 2009)
-		// Fitness = Priority - ServerPowerCost - CoolingPowerCost
+		// MTDP fitness (bản đơn giản cho thực nghiệm local):
+		//   - Ưu tiên tổng priority
+		//   - Minimize P_DC = P_server + P_cooling
+		//   - Tránh maxRatio (utilization) quá cao → nóng → cooling cost lớn
+
+		// Nếu vi phạm capacity → phạt nặng như cũ
 		if maxRatio > 1 {
-			// Heavy penalty for resource violations
 			return sumPri - penaltyWeight*sumPri*(maxRatio-1.5)
 		}
 
-		// Count active "servers" (simplified: count apps as servers)
-		// In real scenario, this would count actual servers/chassis
-		activeServers := 0
-		for _, g := range genes {
-			if g {
-				activeServers++
-			}
+		// Tổng utilization ~ maxRatio (0..1)
+		util := maxRatio
+		if util < 0 {
+			util = 0
 		}
-		totalApps := len(genes)
-
-		// Server consolidation bonus: fewer active servers = better
-		// Normalize: consolidationRatio = 1 - (activeServers / totalApps)
-		// More consolidation (fewer servers) = higher bonus
-		consolidationRatio := 0.0
-		if totalApps > 0 {
-			consolidationRatio = 1.0 - float64(activeServers)/float64(totalApps)
+		if util > 1 {
+			util = 1
 		}
 
-		// Temperature-aware penalty (simulated)
-		// Higher resource usage = higher temperature = higher cooling cost
-		// Use maxRatio as proxy for temperature (higher utilization = hotter)
-		avgTemp := 20.0 + maxRatio*10.0 // Simulated: 20-30°C based on utilization
-		coolingCost := 0.0
-		if avgTemp > 25.0 {
-			// Cooling needed when temp > 25°C
-			excessTemp := avgTemp - 25.0
-			coolingCost = 0.05 * excessTemp * excessTemp // Quadratic cooling cost
+		// Mô hình power + cooling đơn giản cho "1 data center"
+		const (
+			pIdleDC = 500.0 // W, idle của DC (giả lập)
+			pPeakDC = 1500.0
+
+			Tsup  = 18.0 // °C
+			Tsafe = 25.0
+			KRise = 12.0 // °C tăng từ idle đến full load
+
+			minCOPTemp = 10.0
+			maxCOPTemp = 30.0
+		)
+
+		// Server power trong DC
+		pServer := pIdleDC + (pPeakDC-pIdleDC)*util
+
+		// Inlet temp ~ 20 + KRise*util
+		Tin := 20.0 + KRise*util
+
+		// Điều chỉnh Tsup để tránh vượt Tsafe (giống Moore)
+		Tadj := Tsafe - Tin
+		TsupAdj := Tsup + Tadj
+		if TsupAdj < minCOPTemp {
+			TsupAdj = minCOPTemp
+		}
+		if TsupAdj > maxCOPTemp {
+			TsupAdj = maxCOPTemp
 		}
 
-		// Server power cost (proportional to active servers)
-		serverPowerCost := 0.02 * float64(activeServers)
+		// COP(TsupAdj) = 0.0068*T^2 + 0.0008*T + 0.458
+		COP := 0.0068*TsupAdj*TsupAdj + 0.0008*TsupAdj + 0.458
+		if COP < 0.1 {
+			COP = 0.1
+		}
 
-		// Priority normalized
-		maxPossible := float64(10 * len(apps))
-		priNorm := sumPri / maxPossible
+		pCool := pServer / COP
+		totalPower := pServer + pCool
 
-		// MTDP fitness: maximize priority, minimize power (server + cooling), maximize consolidation
-		// w1*Priority + w2*Consolidation - w3*ServerPower - w4*CoolingPower
-		w1, w2, w3, w4 := 0.5, 0.3, 0.1, 0.1
-		fitness := w1*priNorm + w2*consolidationRatio - w3*serverPowerCost - w4*coolingCost
+		// Phạt mạnh nếu inlet vượt Tsafe
+		if Tin > Tsafe {
+			over := Tin - Tsafe
+			totalPower += 300.0 * over
+		}
 
-		// Scale to similar range as other algorithms
-		return fitness * maxPossible * 2.0
+		// Fitness = Priority - penaltyWeight * P_DC
+		// → GA sẽ trade-off giữa ưu tiên và power/temperature
+		fitness := sumPri - penaltyWeight*totalPower
+		return fitness
 
 	default:
 		return sumPri

@@ -38,9 +38,9 @@ type Mtdp struct {
 	AvgTemperature float64
 
 	// Ghi lại best solution qua các iteration
-	BestFitnessRecords   []float64
-	BestSolnRecords      []asmodel.Solution
-	BestFitnessEachIter  []float64
+	BestFitnessRecords  []float64
+	BestSolnRecords     []asmodel.Solution
+	BestFitnessEachIter []float64
 }
 
 // Constructor
@@ -231,25 +231,31 @@ func (m *Mtdp) Fitness(clouds map[string]asmodel.Cloud,
 		return -1e12
 	}
 
-	// tham số model (đơn vị W, OC gần sát paper nhưng đơn giản)
+	// Tham số power + thermal (đơn vị W, °C)
 	const (
-		pIdlePerCloud   = 120.0
-		pPeakPerCloud   = 250.0
-		penaltyReject   = 800.0
-		minCOP          = 1.5
-		maxCOP          = 4.5
-		minTempForCOP   = 18.0
-		maxTempForCOP   = 28.0
+		pIdlePerCloud = 120.0 // công suất idle một cloud (server)
+		pPeakPerCloud = 250.0 // công suất full load một cloud
+
+		penaltyReject = 800.0 // phạt cho mỗi app bị reject
+
+		// Mô hình nhiệt độ đơn giản, gắn với Moore:
+		Tsup  = 18.0 // °C, nhiệt độ gió lạnh CRAC thổi ra
+		Tsafe = 25.0 // °C, giới hạn inlet an toàn
+		KRise = 10.0 // °C, mức tăng nhiệt khi full load
+
+		// Giới hạn cho COP(Tsup)
+		minCOPTemp = 10.0
+		maxCOPTemp = 30.0
 	)
 
-	// nhóm CPU per cloud, đếm rejected
+	// Gom CPU per cloud + đếm rejected
 	perCloudCpu := make(map[string]float64)
 	rejectedCount := 0
 
 	for appName, app := range apps {
 		gene, ok := chromosome.AppsSolution[appName]
 		if !ok {
-			// không có gene cho app này → coi như reject + phạt nặng
+			// không có gene cho app này → coi như reject + phạt
 			rejectedCount++
 			continue
 		}
@@ -275,45 +281,78 @@ func (m *Mtdp) Fitness(clouds map[string]asmodel.Cloud,
 		perCloudCpu[clName] += float64(cpu)
 	}
 
-	// tính P_server + P_cool
-	var totalPower float64 = 0
+	// Nếu tất cả đều bị reject → chỉ còn penaltyReject
+	if len(perCloudCpu) == 0 {
+		totalPower := penaltyReject * float64(rejectedCount)
+		return -totalPower
+	}
+
+	// 1) Tính power + nhiệt độ inlet từng cloud
+	totalServerPower := 0.0
+	maxTin := Tsup // dùng để tìm Tmax trong DC
 
 	for clName, usedCpu := range perCloudCpu {
 		if usedCpu <= 0 {
 			continue
 		}
 
-		// "utilization" giả định (không cần biết capacity thật)
-		util := usedCpu / (usedCpu + 4.0) // saturates < 1
+		// Utilization "ảo" (không có capacity thật, nên dùng hàm saturate)
+		util := usedCpu / (usedCpu + 4.0) // càng nhiều CPU → càng gần 1.0
+		if util < 0 {
+			util = 0
+		}
+		if util > 1 {
+			util = 1
+		}
 
-		// server power cho cloud này
+		// Server power cho cloud này
 		pServer := pIdlePerCloud + (pPeakPerCloud-pIdlePerCloud)*util
+		totalServerPower += pServer
 
-		// nhiệt độ cloud / default avg
-		temp := m.AvgTemperature
+		// Nhiệt độ cloud (nếu có) dùng làm nền, không thì dùng AvgTemperature
+		baseTemp := m.AvgTemperature
 		if c, ok := clouds[clName]; ok && c.TemperatureC > 0 {
-			temp = c.TemperatureC
-		}
-		if temp < minTempForCOP {
-			temp = minTempForCOP
-		}
-		if temp > maxTempForCOP {
-			temp = maxTempForCOP
+			baseTemp = c.TemperatureC
 		}
 
-		// COP tăng theo nhiệt độ (warm air supply → higher COP)
-		r := (temp - minTempForCOP) / (maxTempForCOP - minTempForCOP)
-		cop := minCOP + (maxCOP-minCOP)*r
-		if cop < 0.5 {
-			cop = 0.5
-		}
+		// Độ tăng nhiệt do load (giống ý tưởng Moore: load ↑ → inlet ↑)
+		dT := KRise * util
+		Tin := baseTemp + dT
 
-		pCool := pServer / cop
-		totalPower += pServer + pCool
+		if Tin > maxTin {
+			maxTin = Tin
+		}
 	}
 
-	// Penalty cho rejected apps (MTDP muốn phục vụ workload, không bỏ app)
-	totalPower += penaltyReject * float64(rejectedCount)
+	// 2) Tính cooling cost theo mô hình COP(Tsup_adj)
+	// Nếu Tmax ≤ Tsafe → có thể tăng Tsup chút để COP cao.
+	// Nếu Tmax > Tsafe → phải hạ Tsup để giữ inlet ≤ Tsafe → COP giảm → tốn điện.
+	Tadj := Tsafe - maxTin // nếu Tmax > Tsafe → Tadj < 0 → TsupAdj < Tsup
+	TsupAdj := Tsup + Tadj // Tsup đã được chỉnh để giữ inlet không vượt ngưỡng
+	if TsupAdj < minCOPTemp {
+		TsupAdj = minCOPTemp
+	}
+	if TsupAdj > maxCOPTemp {
+		TsupAdj = maxCOPTemp
+	}
+
+	// COP(T) = 0.0068*T^2 + 0.0008*T + 0.458  (từ Moore)
+	cop := 0.0068*TsupAdj*TsupAdj + 0.0008*TsupAdj + 0.458
+	if cop < 0.1 {
+		cop = 0.1
+	}
+
+	pCooling := totalServerPower / cop
+
+	// 3) Thêm penalty cho app bị reject
+	totalPower := totalServerPower + pCooling + penaltyReject*float64(rejectedCount)
+
+	// 4) Nếu Tmax vượt Tsafe nhiều → phạt thêm (tránh hotspot)
+	if maxTin > Tsafe {
+		over := maxTin - Tsafe
+		// mỗi 1°C vượt ngưỡng cộng thêm 200W tương đương vào cost
+		totalPower += 200.0 * over
+	}
 
 	// GA maximizes fitness → ta đổi dấu
 	return -totalPower
